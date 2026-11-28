@@ -2,6 +2,7 @@
 #define RENDER_H
 
 #include "fft.h"
+#include "metadata.h"
 #include <windows.h>
 
 #define NUM_BARS 20
@@ -18,6 +19,10 @@ typedef struct {
     LARGE_INTEGER last_counter;
     int last_width;
     int last_height;
+    uint32_t last_media_sequence;
+    int last_art_width;
+    int last_art_height;
+    int last_show_art;
 } RenderState;
 
 // Initialize render state with noise reduction (0-100) and debug mode flag
@@ -27,6 +32,6 @@ void init_render_state(RenderState *state, int noise_reduction, int debug_mode);
 void set_noise_reduction(RenderState *state, int noise_reduction);
 
 // Process FFT output, calculate logarithmic bands, apply autosens/smoothing/gravity, and render the frame
-void render_frame(const Complex *fft_result, int fft_size, RenderState *state, const char *title, const char *artist);
+void render_frame(const Complex *fft_result, int fft_size, RenderState *state, const MediaInfo *media);
 
 #endif // RENDER_H

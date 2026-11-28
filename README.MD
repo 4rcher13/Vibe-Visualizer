@@ -4,10 +4,11 @@ Un visualizador de audio minimalista y ligero para la terminal de Windows con la
 
 ## Características
 
-* **10 Barras Verticales:** Animación fluida generada con bloques Unicode de forma eficiente.
+* **Espectro de Frecuencias:** Animación fluida generada con bloques Unicode de forma eficiente.
+* **Carátula en Arte ASCII / Bloques ANSI:** Captura nativa de la carátula en reproducción (WinRT GSMTC) y renderizado en tiempo real con bloques Unicode (`▀`) y colores ANSI TrueColor de 24 bits.
 * **Detección Automática:** Muestra el título de la canción y el artista centrado abajo en tiempo real.
 * **Alto Rendimiento:** Renderizado directo en la terminal mediante códigos de escape ANSI, evitando parpadeos y uso excesivo de CPU.
-* **Compatibilidad Nativa:** Diseñado para correr directamente en Windows Terminal sin necesidad de WSL ni compiladores pesados.
+* **Compatibilidad Nativa:** Diseñado para correr directamente en Windows Terminal sin necesidad de WSL ni dependencias externas pesadas.
 
 ## Inspiración
 

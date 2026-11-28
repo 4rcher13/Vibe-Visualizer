@@ -58,8 +58,81 @@ void init_render_state(RenderState *state, int noise_reduction, int debug_mode) 
     state->debug_mode = debug_mode;
     state->last_width = 0;
     state->last_height = 0;
+    state->last_media_sequence = UINT32_MAX;
+    state->last_art_width = 0;
+    state->last_art_height = 0;
+    state->last_show_art = 0;
     set_noise_reduction(state, noise_reduction);
     QueryPerformanceCounter(&state->last_counter);
+}
+
+static int append_text(char *buffer, int offset, int capacity, const char *text) {
+    int written = snprintf(buffer + offset, (size_t)(capacity - offset), "%s", text);
+    if (written < 0 || written >= capacity - offset) return capacity - 1;
+    return offset + written;
+}
+
+static int append_spaces(char *buffer, int offset, int capacity, int count) {
+    while (count-- > 0 && offset < capacity - 1) buffer[offset++] = ' ';
+    buffer[offset] = '\0';
+    return offset;
+}
+
+static char cover_character(float luminance) {
+    // Sparse-to-dense ramp. The colored glyphs retain the cover palette while
+    // density preserves its shape, like terminal ASCII art rather than pixels.
+    static const char ramp[] = " .,:;irsXA253hMHGS#9B&@";
+    int levels = (int)sizeof(ramp) - 2;
+    int index = (int)(clampf(luminance, 0.0f, 1.0f) * levels + 0.5f);
+    return ramp[index];
+}
+
+static int append_cover(char *buffer, int offset, int capacity, const MediaInfo *media,
+                        int art_width, int art_height, int console_width) {
+    float low = 255.0f, high = 0.0f;
+    for (int y = 0; y < ART_SOURCE_HEIGHT; y++) {
+        for (int x = 0; x < ART_SOURCE_WIDTH; x++) {
+            const uint8_t *px = media->art_pixels[y][x];
+            float lum = 0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2];
+            if (lum < low) low = lum;
+            if (lum > high) high = lum;
+        }
+    }
+    // Avoid blowing up noise on nearly flat covers.
+    if (high - low < 24.0f) {
+        low = 0.0f;
+        high = 255.0f;
+    }
+
+    int left_pad = (console_width - art_width) / 2;
+    for (int y = 0; y < art_height; y++) {
+        offset = append_spaces(buffer, offset, capacity, left_pad);
+        int sy0 = (y * ART_SOURCE_HEIGHT) / art_height;
+        int sy1 = ((y + 1) * ART_SOURCE_HEIGHT) / art_height;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+
+        for (int x = 0; x < art_width; x++) {
+            int sx0 = (x * ART_SOURCE_WIDTH) / art_width;
+            int sx1 = ((x + 1) * ART_SOURCE_WIDTH) / art_width;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            int count = 0, red = 0, green = 0, blue = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                for (int sx = sx0; sx < sx1; sx++) {
+                    const uint8_t *px = media->art_pixels[sy][sx];
+                    red += px[0]; green += px[1]; blue += px[2]; count++;
+                }
+            }
+            red /= count; green /= count; blue /= count;
+            float lum = (0.299f * red + 0.587f * green + 0.114f * blue - low) / (high - low);
+            lum = powf(clampf(lum, 0.0f, 1.0f), 0.85f);
+            int written = snprintf(buffer + offset, (size_t)(capacity - offset),
+                                   "\033[38;2;%d;%d;%dm%c", red, green, blue, cover_character(lum));
+            if (written < 0 || written >= capacity - offset) return capacity - 1;
+            offset += written;
+        }
+        offset = append_text(buffer, offset, capacity, "\033[0m\033[K\n");
+    }
+    return offset;
 }
 
 // Helper to calculate active console width and height
@@ -194,7 +267,7 @@ static void get_row_color(int row, int max_rows, int *r_out, int *g_out, int *b_
     }
 }
 
-void render_frame(const Complex *fft_result, int fft_size, RenderState *state, const char *title, const char *artist) {
+void render_frame(const Complex *fft_result, int fft_size, RenderState *state, const MediaInfo *media) {
     // 1. Precise dt timing calculation via QueryPerformanceCounter
     LARGE_INTEGER count, freq;
     QueryPerformanceFrequency(&freq);
@@ -211,28 +284,29 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
     int console_width, console_height;
     get_console_size(&console_width, &console_height);
 
-    // Detect window resize: immediately clear screen to eliminate ghosting & buffer reflow artifacts
-    if (console_width != state->last_width || console_height != state->last_height) {
+    int resized = console_width != state->last_width || console_height != state->last_height;
+    if (resized) {
         state->last_width = console_width;
         state->last_height = console_height;
-        
-        HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
-        CONSOLE_SCREEN_BUFFER_INFO csbi;
-        if (GetConsoleScreenBufferInfo(hConsole, &csbi)) {
-            DWORD written;
-            DWORD cells = csbi.dwSize.X * csbi.dwSize.Y;
-            COORD origin = {0, 0};
-            FillConsoleOutputCharacterA(hConsole, ' ', cells, origin, &written);
-            FillConsoleOutputAttribute(hConsole, csbi.wAttributes, cells, origin, &written);
-            SetConsoleCursorPosition(hConsole, origin);
-        }
-        printf("\033[2J\033[3J\033[H");
-        fflush(stdout);
     }
 
-    // Dynamic height calculation: guarantee total rendered lines never exceed console_height
-    int non_bar_lines = (state->debug_mode ? 1 : 0) + (console_height >= 16 ? 3 : 2) + 1;
-    int active_height = console_height - non_bar_lines;
+    // The cover sits above the spectrum.  Fit a square image in terminal cells
+    // (characters are approximately 2:1 high:wide) without ever wrapping.
+    int header_rows = state->debug_mode ? 1 : 0;
+    int available_art_rows = console_height - header_rows - 3 - 6;
+    int art_width = console_width - 4;
+    if (art_width > ART_SOURCE_WIDTH) art_width = ART_SOURCE_WIDTH;
+    if (art_width > available_art_rows * 2) art_width = available_art_rows * 2;
+    if (art_width < 0) art_width = 0;
+    if (art_width & 1) art_width--;
+    int art_height = art_width / 2;
+    int show_art = media && media->has_art && art_width >= 20 && art_height >= 10;
+    if (!show_art) {
+        art_width = 0;
+        art_height = 0;
+    }
+
+    int active_height = console_height - header_rows - art_height - (show_art ? 3 : 2);
     if (active_height > MAX_HEIGHT) active_height = MAX_HEIGHT;
     if (active_height < 3) active_height = 3;
     
@@ -292,10 +366,8 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
     float target_height = (float)active_height * 0.85f;
     if (frame_energy >= 1e-5f * norm_factor) {
         if (bar_max >= (float)active_height) {
-            // Rapid response down when hitting ceiling
             state->sens *= 0.98f;
         } else if (bar_max < target_height && bar_max > 0.5f) {
-            // Slow response up when audio is quiet
             state->sens *= 1.002f;
         }
         state->sens = clampf(state->sens, SENS_MIN, SENS_MAX);
@@ -307,12 +379,10 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
         float target = raw_heights[i];
         
         if (target > state->bars[i]) {
-            // RISING: Temporal Integral Filter Smoothing
             float alpha = 1.0f - powf(state->integral_weight, dt * 60.0f);
             state->bars[i] += (target - state->bars[i]) * alpha;
             state->fall_velocity[i] = 0.0f;
         } else {
-            // FALLING: Gravity Physical Acceleration (* dt)
             state->fall_velocity[i] += gravity_scaled * dt;
             state->bars[i] -= state->fall_velocity[i] * dt;
             
@@ -326,7 +396,7 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
         }
     }
     
-    // 6. Memory Buffer Render (Responsive Bar Width, Spacing, and Dynamic Centering)
+    // 6. Responsive bars. They use the full terminal width below the centered cover.
     int usable_width = console_width - 2;
     if (usable_width < 6) usable_width = 6;
 
@@ -336,32 +406,31 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
     int bar_trail_spaces = 1;
 
     // Adapt bar layout so it never wraps regardless of window width
-    if (usable_width >= 140) {
+    if (usable_width >= 120) {
         bar_block_width = 2;
         bar_lead_spaces = 0;
         bar_trail_spaces = 4; // 6 cols per bar -> 120 cols
-    } else if (usable_width >= 105) {
+    } else if (usable_width >= 100) {
         bar_block_width = 2;
         bar_lead_spaces = 0;
         bar_trail_spaces = 3; // 5 cols per bar -> 100 cols
-    } else if (usable_width >= 84) {
+    } else if (usable_width >= 80) {
         bar_block_width = 1;
         bar_lead_spaces = 1;
-        bar_trail_spaces = 2; // 4 cols per bar (" %s  ") -> 80 cols
-    } else if (usable_width >= 64) {
+        bar_trail_spaces = 2; // 4 cols per bar -> 80 cols
+    } else if (usable_width >= 60) {
         bar_block_width = 1;
         bar_lead_spaces = 1;
-        bar_trail_spaces = 1; // 3 cols per bar (" %s ") -> 60 cols
-    } else if (usable_width >= 44) {
+        bar_trail_spaces = 1; // 3 cols per bar -> 60 cols
+    } else if (usable_width >= 40) {
         bar_block_width = 1;
         bar_lead_spaces = 0;
-        bar_trail_spaces = 1; // 2 cols per bar ("%s ") -> 40 cols
-    } else if (usable_width >= 22) {
+        bar_trail_spaces = 1; // 2 cols per bar -> 40 cols
+    } else if (usable_width >= 20) {
         bar_block_width = 1;
         bar_lead_spaces = 0;
-        bar_trail_spaces = 0; // 1 col per bar ("%s") -> 20 cols
+        bar_trail_spaces = 0; // 1 col per bar -> 20 cols
     } else {
-        // Ultra-narrow window: scale rendered bars down to fit exactly
         bar_block_width = 1;
         bar_lead_spaces = 0;
         bar_trail_spaces = 0;
@@ -370,37 +439,42 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
     }
 
     int col_width = bar_lead_spaces + bar_block_width + bar_trail_spaces;
-    int total_width = num_bars * col_width;
-    int horizontal_offset = (console_width - total_width) / 2;
+    int total_bars_width = num_bars * col_width;
+    int horizontal_offset = (console_width - total_bars_width) / 2;
     if (horizontal_offset < 1) horizontal_offset = 1;
-    if (horizontal_offset + total_width >= console_width) {
-        horizontal_offset = console_width - total_width - 1;
+    if (horizontal_offset + total_bars_width >= console_width) {
+        horizontal_offset = console_width - total_bars_width - 1;
         if (horizontal_offset < 0) horizontal_offset = 0;
     }
 
-    char left_pad[256] = {0};
-    for (int p = 0; p < horizontal_offset && p < 255; p++) {
-        left_pad[p] = ' ';
+    static char buffer[262144];
+    int offset = 0;
+
+    int cover_changed = (media ? media->sequence : 0) != state->last_media_sequence;
+    int layout_changed = resized || show_art != state->last_show_art ||
+                         art_width != state->last_art_width || art_height != state->last_art_height;
+    if (cover_changed || layout_changed) {
+        offset = append_text(buffer, offset, (int)sizeof(buffer), "\033[2J\033[3J\033[H");
+        if (state->debug_mode) {
+            int written = snprintf(buffer + offset, sizeof(buffer) - (size_t)offset,
+                                   "\033[93m[DEBUG] WxH: %dx%d | art: %dx%d | dt: %.4fs (%.1f FPS)\033[0m\033[K\n",
+                                   console_width, console_height, art_width, art_height, dt, fps);
+            if (written > 0) offset += written;
+        }
+        if (show_art) offset = append_cover(buffer, offset, (int)sizeof(buffer), media, art_width, art_height, console_width);
+        state->last_media_sequence = media ? media->sequence : 0;
+        state->last_art_width = art_width;
+        state->last_art_height = art_height;
+        state->last_show_art = show_art;
     }
 
-    char buffer[32768];
-    int offset = 0;
-    
-    // Reset cursor to top-left
-    offset += sprintf(buffer + offset, "\033[H");
-    
-    // Render Debug Overlay only if explicitly enabled
-    if (state->debug_mode) {
-        offset += sprintf(buffer + offset, "%s\033[93m[DEBUG] WxH: %dx%d | sens: %.2f | nr: %d | bar_max: %.2f | dt: %.4fs (%.1f FPS)\033[0m\033[K\n",
-                          left_pad, console_width, console_height, state->sens, state->noise_reduction, bar_max, dt, fps);
-    }
-    
-    // Render vertical bars top-to-bottom
+    int bar_top = header_rows + art_height + (show_art ? 2 : 1);
+    offset += snprintf(buffer + offset, sizeof(buffer) - (size_t)offset, "\033[%d;1H", bar_top);
+
     for (int row = active_height - 1; row >= 0; row--) {
+        offset = append_spaces(buffer, offset, (int)sizeof(buffer), horizontal_offset);
         int r_val, g_val, b_val;
         get_row_color(row, active_height, &r_val, &g_val, &b_val);
-        
-        offset += sprintf(buffer + offset, "%s", left_pad);
         offset += sprintf(buffer + offset, "\033[38;2;%d;%d;%dm", r_val, g_val, b_val);
         
         for (int col = 0; col < num_bars; col++) {
@@ -433,14 +507,10 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
         offset += sprintf(buffer + offset, "\033[0m\033[K\n");
     }
     
-    // 7. Visual Spacing / Breathing Room between bars and metadata line
-    int space_lines = (console_height >= 16) ? 2 : 1;
-    for (int s = 0; s < space_lines; s++) {
-        offset += sprintf(buffer + offset, "\033[K\n");
-    }
-    
-    // 8. Render only the Artist and Song Title (safely truncated and centered)
+    // 7. Render artist and title below the spectrum.
     char raw_info[256] = {0};
+    const char *title = media ? media->title : "";
+    const char *artist = media ? media->artist : "";
     int has_title = (title && strlen(title) > 0);
     int has_artist = (artist && strlen(artist) > 0);
     
@@ -467,13 +537,9 @@ void render_frame(const Complex *fft_result, int fft_size, RenderState *state, c
         if (info_padding < 0) info_padding = 0;
     }
     
-    for (int p = 0; p < info_padding; p++) {
-        buffer[offset++] = ' ';
-    }
+    offset = append_spaces(buffer, offset, (int)sizeof(buffer), info_padding);
     offset += sprintf(buffer + offset, "\033[1;38;2;255;105;180m%s\033[0m\033[K\n", formatted_info);
-    
-    // Clear any extra residual lines below
-    offset += sprintf(buffer + offset, "\033[K\n");
+    offset += sprintf(buffer + offset, "\033[K");
     
     printf("%s", buffer);
     fflush(stdout);

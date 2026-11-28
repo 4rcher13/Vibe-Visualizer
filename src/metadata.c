@@ -1,43 +1,82 @@
 #include "metadata.h"
 #include <windows.h>
+#include <string.h>
 
-int read_shared_metadata(char *title, char *artist, int max_len) {
+int read_shared_metadata_full(MediaInfo *info) {
+    if (!info) return 0;
+
     HANDLE hMapFile = OpenFileMappingA(FILE_MAP_READ, FALSE, SHM_NAME);
-
     if (hMapFile == NULL) {
-        return 0; // No esta corriendo o no se ha creado
+        return 0;
     }
 
     char *pBuf = (char *)MapViewOfFile(hMapFile, FILE_MAP_READ, 0, 0, SHM_SIZE);
-
     if (pBuf == NULL) {
         CloseHandle(hMapFile);
         return 0;
     }
 
-    // Format is: Title\nArtist\0
-    int i = 0;
-    int j = 0;
+    SharedPayload *payload = (SharedPayload *)pBuf;
 
-    // Read title
-    while (pBuf[i] != '\n' && pBuf[i] != '\0' && i < SHM_SIZE - 1 && j < max_len - 1) {
-        title[j++] = pBuf[i++];
-    }
-    title[j] = '\0';
+    // Verificar si contiene el encabezado estructurado de Vibe-Visualizer
+    if (payload->magic == VIBE_MAGIC) {
+        strncpy(info->title, payload->title, sizeof(info->title) - 1);
+        info->title[sizeof(info->title) - 1] = '\0';
 
-    if (pBuf[i] == '\n') {
-        i++;
-    }
+        strncpy(info->artist, payload->artist, sizeof(info->artist) - 1);
+        info->artist[sizeof(info->artist) - 1] = '\0';
 
-    // Read artist
-    j = 0;
-    while (pBuf[i] != '\0' && i < SHM_SIZE - 1 && j < max_len - 1) {
-        artist[j++] = pBuf[i++];
+        info->has_art = payload->has_art ? 1 : 0;
+        info->sequence = payload->sequence;
+        if (info->has_art) {
+            memcpy(info->art_pixels, payload->art_pixels, sizeof(info->art_pixels));
+        } else {
+            memset(info->art_pixels, 0, sizeof(info->art_pixels));
+        }
+    } else {
+        // Fallback para formato de texto plano heredado: Title\nArtist\0
+        int i = 0;
+        int j = 0;
+
+        while (pBuf[i] != '\n' && pBuf[i] != '\0' && i < SHM_SIZE - 1 && j < (int)sizeof(info->title) - 1) {
+            info->title[j++] = pBuf[i++];
+        }
+        info->title[j] = '\0';
+
+        if (pBuf[i] == '\n') i++;
+
+        j = 0;
+        while (pBuf[i] != '\0' && i < SHM_SIZE - 1 && j < (int)sizeof(info->artist) - 1) {
+            info->artist[j++] = pBuf[i++];
+        }
+        info->artist[j] = '\0';
+
+        info->has_art = 0;
+        info->sequence = 0;
+        memset(info->art_pixels, 0, sizeof(info->art_pixels));
     }
-    artist[j] = '\0';
 
     UnmapViewOfFile(pBuf);
     CloseHandle(hMapFile);
+    return 1;
+}
+
+int read_shared_metadata(char *title, char *artist, int max_len) {
+    MediaInfo info;
+    memset(&info, 0, sizeof(info));
+
+    if (!read_shared_metadata_full(&info)) {
+        return 0;
+    }
+
+    if (title && max_len > 0) {
+        strncpy(title, info.title, max_len - 1);
+        title[max_len - 1] = '\0';
+    }
+    if (artist && max_len > 0) {
+        strncpy(artist, info.artist, max_len - 1);
+        artist[max_len - 1] = '\0';
+    }
 
     return 1;
 }

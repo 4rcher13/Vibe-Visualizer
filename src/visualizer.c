@@ -53,6 +53,12 @@ static int run_synthetic_test(int noise_reduction, int debug_mode) {
     short audioBuffer[FRAMES_PER_BUFFER];
     Complex fftBuffer[FRAMES_PER_BUFFER];
     
+    MediaInfo testMedia;
+    memset(&testMedia, 0, sizeof(testMedia));
+    strncpy(testMedia.title, "Sine 1kHz", sizeof(testMedia.title) - 1);
+    strncpy(testMedia.artist, "Prueba Sintetica", sizeof(testMedia.artist) - 1);
+    testMedia.has_art = 0;
+    
     float freq = 1000.0f;
     for (int frame = 0; frame < 100; frame++) {
         for (int i = 0; i < FRAMES_PER_BUFFER; i++) {
@@ -61,7 +67,7 @@ static int run_synthetic_test(int noise_reduction, int debug_mode) {
         }
         apply_hann_window(audioBuffer, fftBuffer, FRAMES_PER_BUFFER);
         fft(fftBuffer, FRAMES_PER_BUFFER);
-        render_frame(fftBuffer, FRAMES_PER_BUFFER, &state, "Sine 1kHz", "Prueba Sintetica");
+        render_frame(fftBuffer, FRAMES_PER_BUFFER, &state, &testMedia);
         Sleep(10);
     }
     return 0;
@@ -154,8 +160,8 @@ int main(int argc, char *argv[]) {
     RenderState renderState;
     init_render_state(&renderState, noise_reduction, debug_mode);
     
-    char currentTitle[128] = "";
-    char currentArtist[128] = "";
+    MediaInfo currentMedia;
+    memset(&currentMedia, 0, sizeof(currentMedia));
     
     // Clear screen initially
     printf("\033[2J");
@@ -173,14 +179,14 @@ int main(int argc, char *argv[]) {
         // 2. Compute FFT Cooley-Tukey
         fft(fftBuffer, FRAMES_PER_BUFFER);
         
-        // 3. Read metadata from shared memory once every 30 frames (~0.5s)
+        // 3. Read metadata and art from shared memory once every 30 frames (~0.5s)
         if (frameCounter % 30 == 0) {
-            read_shared_metadata(currentTitle, currentArtist, 128);
+            read_shared_metadata_full(&currentMedia);
         }
         frameCounter++;
         
-        // 4. Render frequencies and metadata
-        render_frame(fftBuffer, FRAMES_PER_BUFFER, &renderState, currentTitle, currentArtist);
+        // 4. Render frequencies, album art and metadata
+        render_frame(fftBuffer, FRAMES_PER_BUFFER, &renderState, &currentMedia);
         
         // Throttle loop cadence
         Sleep(10);

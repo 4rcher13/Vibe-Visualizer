@@ -3,31 +3,73 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.Graphics.Imaging.h>
 
 #include <iostream>
 #include <string>
+#include <vector>
 #include <chrono>
 #include <thread>
+#include <cstring>
+
+#include "metadata.h"
 
 #pragma comment(lib, "windowsapp.lib")
 
-#define SHM_NAME "VibeVisualizerMetadata"
-#define SHM_SIZE 512
-
 using namespace winrt;
 using namespace Windows::Media::Control;
+using namespace Windows::Storage::Streams;
+using namespace Windows::Graphics::Imaging;
 
-// Escribe los metadatos formateados como: Title\nArtist\0
-static void write_metadata(char* pBuf, const std::string& title, const std::string& artist) {
-    if (!pBuf) return;
+// Extract the cover once at a high source resolution.  The renderer chooses
+// the final character grid from the current terminal dimensions.
+static bool extract_art_pixels(IRandomAccessStreamReference const& thumbRef,
+                               uint8_t art_pixels[ART_SOURCE_HEIGHT][ART_SOURCE_WIDTH][3]) {
+    try {
+        if (!thumbRef) return false;
 
-    std::string payload = title + "\n" + artist;
-    if (payload.length() >= SHM_SIZE) {
-        payload = payload.substr(0, SHM_SIZE - 1);
+        auto stream = thumbRef.OpenReadAsync().get();
+        if (!stream || stream.Size() == 0) return false;
+
+        auto decoder = BitmapDecoder::CreateAsync(stream).get();
+
+        BitmapTransform transform;
+        transform.ScaledWidth(ART_SOURCE_WIDTH);
+        transform.ScaledHeight(ART_SOURCE_HEIGHT);
+        transform.InterpolationMode(BitmapInterpolationMode::Linear);
+
+        auto pixelData = decoder.GetPixelDataAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            transform,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage
+        ).get();
+
+        auto pixels = pixelData.DetachPixelData();
+        if (pixels.size() < (size_t)(ART_SOURCE_WIDTH * ART_SOURCE_HEIGHT * 4)) {
+            return false;
+        }
+
+        for (int y = 0; y < ART_SOURCE_HEIGHT; y++) {
+            for (int x = 0; x < ART_SOURCE_WIDTH; x++) {
+                size_t idx = (y * ART_SOURCE_WIDTH + x) * 4;
+                art_pixels[y][x][0] = pixels[idx + 0];
+                art_pixels[y][x][1] = pixels[idx + 1];
+                art_pixels[y][x][2] = pixels[idx + 2];
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
+}
 
-    memset(pBuf, 0, SHM_SIZE);
-    memcpy(pBuf, payload.c_str(), payload.length());
+// Escribe la estructura SharedPayload en la memoria compartida
+static void write_shared_payload(char* pBuf, const SharedPayload& payload) {
+    if (!pBuf) return;
+    memcpy(pBuf, &payload, sizeof(SharedPayload));
 }
 
 int main(int argc, char* argv[]) {
@@ -46,7 +88,7 @@ int main(int argc, char* argv[]) {
         hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
     }
 
-    // Crear o abrir la memoria compartida
+    // Crear o abrir la memoria compartida con el nuevo tamaño de 64 KB
     HANDLE hMapFile = CreateFileMappingA(
         INVALID_HANDLE_VALUE,
         NULL,
@@ -68,8 +110,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Inicializar memoria compartida con datos vacios
-    write_metadata(pBuf, "", "");
+    // Inicializar memoria compartida con datos limpios
+    SharedPayload currentPayload;
+    memset(&currentPayload, 0, sizeof(currentPayload));
+    currentPayload.magic = VIBE_MAGIC;
+    currentPayload.version = 3;
+    currentPayload.sequence = 0;
+    currentPayload.has_art = 0;
+    write_shared_payload(pBuf, currentPayload);
 
     try {
         init_apartment(apartment_type::multi_threaded);
@@ -79,7 +127,7 @@ int main(int argc, char* argv[]) {
         std::string lastArtist = "";
 
         while (true) {
-            // Si el proceso padre termino, salir inmediatamente para evitar procesos huerfanos
+            // Si el proceso padre terminó, salir inmediatamente para evitar procesos huérfanos
             if (hParent != NULL) {
                 DWORD waitRes = WaitForSingleObject(hParent, 0);
                 if (waitRes == WAIT_OBJECT_0) {
@@ -96,17 +144,40 @@ int main(int argc, char* argv[]) {
                             std::string title = to_string(props.Title());
                             std::string artist = to_string(props.Artist());
 
+                            // Solo re-procesar y extraer la imagen cuando cambie la canción
                             if (title != lastTitle || artist != lastArtist) {
                                 lastTitle = title;
                                 lastArtist = artist;
-                                write_metadata(pBuf, title, artist);
+
+                                memset(&currentPayload, 0, sizeof(currentPayload));
+                                currentPayload.magic = VIBE_MAGIC;
+                                currentPayload.version = 3;
+                                currentPayload.sequence++;
+
+                                strncpy(currentPayload.title, title.c_str(), sizeof(currentPayload.title) - 1);
+                                strncpy(currentPayload.artist, artist.c_str(), sizeof(currentPayload.artist) - 1);
+
+                                // Intentar extraer la carátula mediante WinRT
+                                auto thumbRef = props.Thumbnail();
+                                if (thumbRef && extract_art_pixels(thumbRef, currentPayload.art_pixels)) {
+                                    currentPayload.has_art = 1;
+                                } else {
+                                    currentPayload.has_art = 0;
+                                }
+
+                                write_shared_payload(pBuf, currentPayload);
                             }
                         }
                     } else {
                         if (!lastTitle.empty() || !lastArtist.empty()) {
                             lastTitle = "";
                             lastArtist = "";
-                            write_metadata(pBuf, "", "");
+                            memset(&currentPayload, 0, sizeof(currentPayload));
+                            currentPayload.magic = VIBE_MAGIC;
+                            currentPayload.version = 3;
+                            currentPayload.sequence++;
+                            currentPayload.has_art = 0;
+                            write_shared_payload(pBuf, currentPayload);
                         }
                     }
                 }
@@ -118,7 +189,7 @@ int main(int argc, char* argv[]) {
         }
 
     } catch (...) {
-        // En caso de error fatal de inicializacion WinRT, limpiar y salir
+        // En caso de error fatal de inicialización WinRT, limpiar y salir
     }
 
     if (pBuf) UnmapViewOfFile(pBuf);
