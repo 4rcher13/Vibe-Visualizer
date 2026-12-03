@@ -11,6 +11,7 @@ try:
     from winrt.windows.media.control import (
         GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         GlobalSystemMediaTransportControlsSession as Session,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     )
     from winrt.windows.storage.streams import DataReader
 except ImportError:
@@ -29,17 +30,23 @@ SHM_SIZE = 65536
 PARENT_CHECK_INTERVAL = 3.0
 
 VIBE_MAGIC = 0x56494245
-VIBE_VERSION = 3
+VIBE_VERSION = 4
 ART_SOURCE_WIDTH = 80
 ART_SOURCE_HEIGHT = 80
+
+STATUS_IDLE = 0
+STATUS_PLAYING = 1
+STATUS_PAUSED = 2
 
 
 class MediaProperties(NamedTuple):
     title: str
     artist: str
+    album: str
+    status: int
 
 
-EMPTY_MEDIA = MediaProperties("", "")
+EMPTY_MEDIA = MediaProperties("", "", "", STATUS_IDLE)
 
 
 def check_parent_alive(parent_pid: int) -> bool:
@@ -94,22 +101,32 @@ async def extract_art_pixels_py(session: Session) -> Optional[bytes]:
         return None
 
 
-def write_metadata_v3(shm: mmap.mmap, seq: int, title: str, artist: str, art_pixels: Optional[bytes]) -> None:
-    """Escribe la estructura binaria SharedPayload en memoria compartida."""
+def _encode_cstr(text: str, size: int = 128) -> bytes:
+    raw = text.encode("utf-8")[: size - 1]
+    return raw + b"\0" * (size - len(raw))
+
+
+def write_metadata_v4(
+    shm: mmap.mmap,
+    seq: int,
+    title: str,
+    artist: str,
+    album: str,
+    status: int,
+    art_pixels: Optional[bytes],
+) -> None:
+    """Escribe la estructura binaria SharedPayload v4 en memoria compartida."""
     pixel_len = ART_SOURCE_WIDTH * ART_SOURCE_HEIGHT * 3
     has_art = 1 if art_pixels and len(art_pixels) == pixel_len else 0
 
-    title_bytes = title.encode("utf-8")[:127] + b"\0"
-    title_bytes = title_bytes + b"\0" * (128 - len(title_bytes))
-
-    artist_bytes = artist.encode("utf-8")[:127] + b"\0"
-    artist_bytes = artist_bytes + b"\0" * (128 - len(artist_bytes))
-
+    title_bytes = _encode_cstr(title, 128)
+    artist_bytes = _encode_cstr(artist, 128)
+    album_bytes = _encode_cstr(album, 128)
     pixels_bytes = art_pixels if has_art else b"\0" * pixel_len
 
-    # struct: magic(I), version(I), seq(I), title(128s), artist(128s), has_art(i), RGB(80*80*3)
+    # struct: magic(I), version(I), seq(I), title(128s), artist(128s), has_art(i), RGB(80*80*3), album(128s), status(i)
     payload = struct.pack(
-        f"<III128s128si{pixel_len}s",
+        f"<III128s128si{pixel_len}s128si",
         VIBE_MAGIC,
         VIBE_VERSION,
         seq,
@@ -117,6 +134,8 @@ def write_metadata_v3(shm: mmap.mmap, seq: int, title: str, artist: str, art_pix
         artist_bytes,
         has_art,
         pixels_bytes,
+        album_bytes,
+        status,
     )
 
     shm.seek(0)
@@ -132,8 +151,11 @@ class MediaWatcher:
         self.manager: Optional[SessionManager] = None
         self.current_session: Optional[Session] = None
         self._media_token = None
+        self._playback_token = None
         self._loop = asyncio.get_event_loop()
         self.last_media: Optional[MediaProperties] = None
+        self.last_track_key: Optional[tuple[str, str, str]] = None
+        self.cached_art: Optional[bytes] = None
         self.seq = 0
 
     async def start(self):
@@ -141,7 +163,7 @@ class MediaWatcher:
         self.manager.add_current_session_changed(self._on_current_session_changed)
         await self._attach_to_current_session()
 
-    def _on_current_session_changed(self):
+    def _on_current_session_changed(self, *args):
         self._loop.call_soon_threadsafe(
             lambda: asyncio.ensure_future(self._attach_to_current_session())
         )
@@ -151,18 +173,31 @@ class MediaWatcher:
             lambda: asyncio.ensure_future(self._refresh_media())
         )
 
+    def _on_playback_info_changed(self, sender, args):
+        self._loop.call_soon_threadsafe(
+            lambda: asyncio.ensure_future(self._refresh_media())
+        )
+
     async def _attach_to_current_session(self):
-        if self.current_session is not None and self._media_token is not None:
-            try:
-                self.current_session.remove_media_properties_changed(self._media_token)
-            except Exception:
-                pass
-            self._media_token = None
+        if self.current_session is not None:
+            if self._media_token is not None:
+                try:
+                    self.current_session.remove_media_properties_changed(self._media_token)
+                except Exception:
+                    pass
+                self._media_token = None
+            if self._playback_token is not None:
+                try:
+                    self.current_session.remove_playback_info_changed(self._playback_token)
+                except Exception:
+                    pass
+                self._playback_token = None
 
         self.current_session = self.manager.get_current_session()
 
         if self.current_session is not None:
             self._media_token = self.current_session.add_media_properties_changed(self._on_media_properties_changed)
+            self._playback_token = self.current_session.add_playback_info_changed(self._on_playback_info_changed)
 
         await self._refresh_media()
 
@@ -171,15 +206,37 @@ class MediaWatcher:
         if media != self.last_media:
             self.last_media = media
             self.seq += 1
-            art_pixels = None
-            if self.current_session and (media.title or media.artist):
-                art_pixels = await extract_art_pixels_py(self.current_session)
-            write_metadata_v3(self.shm, self.seq, media.title, media.artist, art_pixels)
+            track_key = (media.title, media.artist, media.album)
+            if track_key != self.last_track_key:
+                self.last_track_key = track_key
+                self.cached_art = None
+                if self.current_session and (media.title or media.artist or media.album):
+                    self.cached_art = await extract_art_pixels_py(self.current_session)
+            write_metadata_v4(
+                self.shm,
+                self.seq,
+                media.title,
+                media.artist,
+                media.album,
+                media.status,
+                self.cached_art,
+            )
 
     async def _get_media_info(self) -> MediaProperties:
         try:
             if self.current_session is None:
                 return EMPTY_MEDIA
+
+            status = STATUS_IDLE
+            try:
+                pb_info = self.current_session.get_playback_info()
+                if pb_info is not None:
+                    if pb_info.playback_status == PlaybackStatus.PLAYING:
+                        status = STATUS_PLAYING
+                    elif pb_info.playback_status == PlaybackStatus.PAUSED:
+                        status = STATUS_PAUSED
+            except Exception:
+                pass
 
             info = await self.current_session.try_get_media_properties_async()
             if info is None:
@@ -187,8 +244,9 @@ class MediaWatcher:
 
             title = info.title.strip() if info.title else ""
             artist = info.artist.strip() if info.artist else ""
+            album = info.album_title.strip() if info.album_title else ""
 
-            return MediaProperties(title, artist)
+            return MediaProperties(title, artist, album, status)
 
         except Exception:
             return EMPTY_MEDIA

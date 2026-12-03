@@ -28,6 +28,14 @@ int read_shared_metadata_full(MediaInfo *info) {
 
         info->has_art = payload->has_art ? 1 : 0;
         info->sequence = payload->sequence;
+        if (payload->version >= 4) {
+            strncpy(info->album, payload->album, sizeof(info->album) - 1);
+            info->album[sizeof(info->album) - 1] = '\0';
+            info->playback_status = payload->playback_status;
+        } else {
+            info->album[0] = '\0';
+            info->playback_status = MEDIA_STATUS_IDLE;
+        }
         if (info->has_art) {
             memcpy(info->art_pixels, payload->art_pixels, sizeof(info->art_pixels));
         } else {
@@ -53,6 +61,8 @@ int read_shared_metadata_full(MediaInfo *info) {
 
         info->has_art = 0;
         info->sequence = 0;
+        info->album[0] = '\0';
+        info->playback_status = MEDIA_STATUS_IDLE;
         memset(info->art_pixels, 0, sizeof(info->art_pixels));
     }
 

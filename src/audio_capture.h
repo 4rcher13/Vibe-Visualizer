@@ -43,6 +43,10 @@ int wasapi_init(WasapiCapture *cap);
 // Returns 1 if the full request was satisfied, 0 if padded with silence.
 int wasapi_read(WasapiCapture *cap, short *buffer, int frames);
 
+// Drain available WASAPI packets into the ring buffer and copy the most recent
+// 'frames' samples into 'buffer' without blocking or zero-padding gaps.
+int wasapi_read_window(WasapiCapture *cap, short *buffer, int frames);
+
 // Stop the stream and release all COM objects and memory.
 void wasapi_cleanup(WasapiCapture *cap);
 

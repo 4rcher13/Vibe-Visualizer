@@ -57,7 +57,10 @@ static int run_synthetic_test(int noise_reduction, int debug_mode) {
     memset(&testMedia, 0, sizeof(testMedia));
     strncpy(testMedia.title, "Sine 1kHz", sizeof(testMedia.title) - 1);
     strncpy(testMedia.artist, "Prueba Sintetica", sizeof(testMedia.artist) - 1);
+    strncpy(testMedia.album, "SYNTHETIC TEST", sizeof(testMedia.album) - 1);
+    testMedia.playback_status = MEDIA_STATUS_PLAYING;
     testMedia.has_art = 0;
+    testMedia.sequence = 1;
     
     float freq = 1000.0f;
     for (int frame = 0; frame < 100; frame++) {
@@ -68,7 +71,7 @@ static int run_synthetic_test(int noise_reduction, int debug_mode) {
         apply_hann_window(audioBuffer, fftBuffer, FRAMES_PER_BUFFER);
         fft(fftBuffer, FRAMES_PER_BUFFER);
         render_frame(fftBuffer, FRAMES_PER_BUFFER, &state, &testMedia);
-        Sleep(10);
+        Sleep(16);
     }
     return 0;
 }
@@ -167,29 +170,39 @@ int main(int argc, char *argv[]) {
     printf("\033[2J");
     
     int frameCounter = 0;
-    
-    // Main visualizer loop (Synchronous single-threaded polling)
+    LARGE_INTEGER perfFreq, frameStart, frameEnd;
+    QueryPerformanceFrequency(&perfFreq);
+    const double targetFrameSec = 1.0 / 60.0;
+
+    // Main visualizer loop (60 FPS paced, non-blocking audio capture)
     while (running) {
-        // Read audio samples from WASAPI loopback (system audio)
-        wasapi_read(&capture, audioBuffer, FRAMES_PER_BUFFER);
-        
+        QueryPerformanceCounter(&frameStart);
+
+        // Read latest audio window from WASAPI loopback (non-blocking)
+        wasapi_read_window(&capture, audioBuffer, FRAMES_PER_BUFFER);
+
         // 1. Apply Hann Window to reduce spectral leakage
         apply_hann_window(audioBuffer, fftBuffer, FRAMES_PER_BUFFER);
-        
+
         // 2. Compute FFT Cooley-Tukey
         fft(fftBuffer, FRAMES_PER_BUFFER);
-        
-        // 3. Read metadata and art from shared memory once every 30 frames (~0.5s)
-        if (frameCounter % 30 == 0) {
+
+        // 3. Read metadata and art from shared memory once every 15 frames (~0.25s)
+        if (frameCounter % 15 == 0) {
             read_shared_metadata_full(&currentMedia);
         }
         frameCounter++;
-        
-        // 4. Render frequencies, album art and metadata
+
+        // 4. Render header, music info, album art and spectrum
         render_frame(fftBuffer, FRAMES_PER_BUFFER, &renderState, &currentMedia);
-        
-        // Throttle loop cadence
-        Sleep(10);
+
+        // 5. Pace loop to ~60 FPS
+        QueryPerformanceCounter(&frameEnd);
+        double elapsed = (double)(frameEnd.QuadPart - frameStart.QuadPart) / (double)perfFreq.QuadPart;
+        double remainingMs = (targetFrameSec - elapsed) * 1000.0;
+        if (remainingMs >= 2.0) {
+            Sleep((DWORD)(remainingMs - 1.0));
+        }
     }
 
     // Cleanup resources

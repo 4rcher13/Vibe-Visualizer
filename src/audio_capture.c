@@ -313,6 +313,65 @@ int wasapi_read(WasapiCapture *cap, short *buffer, int frames) {
     return full;
 }
 
+int wasapi_read_window(WasapiCapture *cap, short *buffer, int frames) {
+    HRESULT hr;
+    UINT32 packetLength = 0;
+
+    hr = cap->pCaptureClient->lpVtbl->GetNextPacketSize(cap->pCaptureClient,
+                                                        &packetLength);
+    if (FAILED(hr)) {
+        memset(buffer, 0, frames * sizeof(short));
+        return 0;
+    }
+
+    while (packetLength > 0) {
+        BYTE *pData = NULL;
+        UINT32 numFramesAvailable = 0;
+        DWORD flags = 0;
+
+        hr = cap->pCaptureClient->lpVtbl->GetBuffer(cap->pCaptureClient, &pData,
+                                                    &numFramesAvailable, &flags,
+                                                    NULL, NULL);
+        if (FAILED(hr)) {
+            break;
+        }
+
+        for (UINT32 f = 0; f < numFramesAvailable; f++) {
+            float monoSample = 0.0f;
+            if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                monoSample = mix_frame_to_mono_float(pData, (int)f, cap->nChannels,
+                                                     cap->bytesPerSample, cap->isFloat);
+            }
+            ring_write(cap, monoSample);
+        }
+
+        cap->pCaptureClient->lpVtbl->ReleaseBuffer(cap->pCaptureClient,
+                                                   numFramesAvailable);
+
+        hr = cap->pCaptureClient->lpVtbl->GetNextPacketSize(cap->pCaptureClient,
+                                                            &packetLength);
+        if (FAILED(hr)) {
+            break;
+        }
+    }
+
+    int total = (cap->ringCount < frames) ? cap->ringCount : frames;
+    int pad = frames - total;
+    if (pad > 0) {
+        memset(buffer, 0, (size_t)pad * sizeof(short));
+    }
+
+    int start = (cap->ringHead - total + cap->ringCapacity) % cap->ringCapacity;
+    for (int i = 0; i < total; i++) {
+        float sample = cap->ringBuf[(start + i) % cap->ringCapacity];
+        if (sample > 1.0f) sample = 1.0f;
+        if (sample < -1.0f) sample = -1.0f;
+        buffer[pad + i] = (short)(sample * 32767.0f);
+    }
+
+    return (total == frames) ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------
 // wasapi_cleanup
 // ---------------------------------------------------------------------------

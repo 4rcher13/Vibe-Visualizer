@@ -114,9 +114,10 @@ int main(int argc, char* argv[]) {
     SharedPayload currentPayload;
     memset(&currentPayload, 0, sizeof(currentPayload));
     currentPayload.magic = VIBE_MAGIC;
-    currentPayload.version = 3;
+    currentPayload.version = 4;
     currentPayload.sequence = 0;
     currentPayload.has_art = 0;
+    currentPayload.playback_status = MEDIA_STATUS_IDLE;
     write_shared_payload(pBuf, currentPayload);
 
     try {
@@ -125,6 +126,8 @@ int main(int argc, char* argv[]) {
 
         std::string lastTitle = "";
         std::string lastArtist = "";
+        std::string lastAlbum = "";
+        int32_t lastStatus = -1;
 
         while (true) {
             // Si el proceso padre terminó, salir inmediatamente para evitar procesos huérfanos
@@ -139,44 +142,73 @@ int main(int argc, char* argv[]) {
                 if (manager) {
                     auto session = manager.GetCurrentSession();
                     if (session) {
+                        int32_t playbackStatus = MEDIA_STATUS_IDLE;
+                        try {
+                            auto pbInfo = session.GetPlaybackInfo();
+                            if (pbInfo) {
+                                auto status = pbInfo.PlaybackStatus();
+                                if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                                    playbackStatus = MEDIA_STATUS_PLAYING;
+                                } else if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) {
+                                    playbackStatus = MEDIA_STATUS_PAUSED;
+                                }
+                            }
+                        } catch (...) {}
+
                         auto props = session.TryGetMediaPropertiesAsync().get();
                         if (props) {
                             std::string title = to_string(props.Title());
                             std::string artist = to_string(props.Artist());
+                            std::string album = to_string(props.AlbumTitle());
 
-                            // Solo re-procesar y extraer la imagen cuando cambie la canción
-                            if (title != lastTitle || artist != lastArtist) {
+                            bool trackChanged = (title != lastTitle || artist != lastArtist || album != lastAlbum);
+                            bool statusChanged = (playbackStatus != lastStatus);
+
+                            if (trackChanged || statusChanged) {
                                 lastTitle = title;
                                 lastArtist = artist;
+                                lastAlbum = album;
+                                lastStatus = playbackStatus;
 
-                                memset(&currentPayload, 0, sizeof(currentPayload));
                                 currentPayload.magic = VIBE_MAGIC;
-                                currentPayload.version = 3;
+                                currentPayload.version = 4;
                                 currentPayload.sequence++;
+                                currentPayload.playback_status = playbackStatus;
 
-                                strncpy(currentPayload.title, title.c_str(), sizeof(currentPayload.title) - 1);
-                                strncpy(currentPayload.artist, artist.c_str(), sizeof(currentPayload.artist) - 1);
+                                if (trackChanged) {
+                                    memset(currentPayload.title, 0, sizeof(currentPayload.title));
+                                    memset(currentPayload.artist, 0, sizeof(currentPayload.artist));
+                                    memset(currentPayload.album, 0, sizeof(currentPayload.album));
 
-                                // Intentar extraer la carátula mediante WinRT
-                                auto thumbRef = props.Thumbnail();
-                                if (thumbRef && extract_art_pixels(thumbRef, currentPayload.art_pixels)) {
-                                    currentPayload.has_art = 1;
-                                } else {
-                                    currentPayload.has_art = 0;
+                                    strncpy(currentPayload.title, title.c_str(), sizeof(currentPayload.title) - 1);
+                                    strncpy(currentPayload.artist, artist.c_str(), sizeof(currentPayload.artist) - 1);
+                                    strncpy(currentPayload.album, album.c_str(), sizeof(currentPayload.album) - 1);
+
+                                    // Intentar extraer la carátula mediante WinRT solo al cambiar de pista
+                                    auto thumbRef = props.Thumbnail();
+                                    if (thumbRef && extract_art_pixels(thumbRef, currentPayload.art_pixels)) {
+                                        currentPayload.has_art = 1;
+                                    } else {
+                                        currentPayload.has_art = 0;
+                                        memset(currentPayload.art_pixels, 0, sizeof(currentPayload.art_pixels));
+                                    }
                                 }
 
                                 write_shared_payload(pBuf, currentPayload);
                             }
                         }
                     } else {
-                        if (!lastTitle.empty() || !lastArtist.empty()) {
+                        if (!lastTitle.empty() || !lastArtist.empty() || !lastAlbum.empty() || lastStatus != MEDIA_STATUS_IDLE) {
                             lastTitle = "";
                             lastArtist = "";
+                            lastAlbum = "";
+                            lastStatus = MEDIA_STATUS_IDLE;
                             memset(&currentPayload, 0, sizeof(currentPayload));
                             currentPayload.magic = VIBE_MAGIC;
-                            currentPayload.version = 3;
+                            currentPayload.version = 4;
                             currentPayload.sequence++;
                             currentPayload.has_art = 0;
+                            currentPayload.playback_status = MEDIA_STATUS_IDLE;
                             write_shared_payload(pBuf, currentPayload);
                         }
                     }

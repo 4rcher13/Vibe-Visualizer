@@ -7,6 +7,7 @@
 
 #define NUM_BARS 20
 #define MAX_HEIGHT 15
+#define VIBE_APP_VERSION "v2.0"
 
 typedef struct {
     float bars[NUM_BARS];
@@ -20,9 +21,10 @@ typedef struct {
     int last_width;
     int last_height;
     uint32_t last_media_sequence;
-    int last_art_width;
-    int last_art_height;
+    int last_art_cols;
+    int last_art_rows;
     int last_show_art;
+    int initialized;
 } RenderState;
 
 // Initialize render state with noise reduction (0-100) and debug mode flag
