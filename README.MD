@@ -22,12 +22,9 @@ y la integración de metadatos multimedia.
 
 ## Requisitos, Compilación y Ejecución
 
-1. Asegúrate de tener un entorno virtual de Python activado e instala las dependencias:
-```bash
-pip install -r requirements.txt
-```
+1. Asegúrate de tener **MSVC (Visual Studio Build Tools)** y **MSYS2 UCRT64 (`gcc`)** instalados.
 
-2. Para compilar el visualizador ejecuta:
+2. Para compilar el visualizador (`visualizador.exe`) y el módulo nativo de metadatos (`media_helper.dll`), ejecuta:
 ```bash
 .\build.bat
 ```

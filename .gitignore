@@ -5,5 +5,9 @@ __pycache__/
 *.diff
 *.o
 *.obj
+*.lib
+*.exp
 media_helper.exe
+media_helper.dll
+visualizador.exe
 .vscode/

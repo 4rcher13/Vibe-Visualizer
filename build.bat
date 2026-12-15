@@ -5,7 +5,7 @@ echo ============================================
 echo   Compilando Vibe-Visualizer
 echo ============================================
 
-:: 1. Intentar compilar Helper Nativo de Metadatos (C++/WinRT con MSVC)
+:: 1. Compilar Modulo Nativo de Metadatos (C++/WinRT DLL con MSVC)
 where cl.exe >nul 2>&1
 if %ERRORLEVEL% equ 0 goto compile_helper
 
@@ -21,31 +21,32 @@ for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "& (Join-Path 
     )
 )
 
-echo [AVISO] Compilador MSVC no encontrado. media_helper.exe no sera compilado.
-echo         El visualizador usara el script de Python si esta disponible.
-goto compile_main
+echo [ERROR] Compilador MSVC no encontrado. Se requiere MSVC para compilar media_helper.dll.
+exit /b 1
 
 :compile_helper
-echo [..] Compilando helper nativo de metadatos (media_helper.exe)...
-cl.exe /nologo /EHsc /std:c++20 /O2 src\media_helper.cpp /Fe:media_helper.exe /Fo:media_helper.obj /link windowsapp.lib >nul 2>&1
-if %ERRORLEVEL% equ 0 (
-    if exist media_helper.obj del media_helper.obj
-    echo [OK] Helper nativo compilado: media_helper.exe
-) else (
-    echo [AVISO] Error al compilar media_helper.exe. Se usara fallback de Python si esta disponible.
+echo [..] Compilando modulo nativo de metadatos (media_helper.dll)...
+cl.exe /nologo /EHsc /std:c++20 /O1 /Os /GL /DNDEBUG /LD src\media_helper.cpp /Fe:media_helper.dll /Fo:media_helper.obj /link /LTCG /OPT:REF /OPT:ICF windowsapp.lib
+if %ERRORLEVEL% neq 0 (
+    echo [ERROR] Error al compilar media_helper.dll.
+    exit /b 1
 )
+if exist media_helper.obj del media_helper.obj
+if exist media_helper.lib del media_helper.lib
+if exist media_helper.exp del media_helper.exp
+echo [OK] Modulo nativo compilado: media_helper.dll
 
-:compile_main
 :: 2. Compilar Visualizador Principal (GCC UCRT64)
 set "PATH=C:\msys64\ucrt64\bin;C:\msys64\usr\bin;%PATH%"
 
 echo [..] Compilando visualizador principal (visualizador.exe)...
-gcc -O2 -Isrc src\visualizer.c src\audio_capture.c src\render.c src\fft.c src\window.c src\metadata.c -o visualizador.exe -lole32 -lm
+gcc -Os -s -Isrc src\visualizer.c src\audio_capture.c src\render.c src\fft.c src\window.c src\metadata.c -o visualizador.exe -lole32 -lm
 
 if %ERRORLEVEL% equ 0 (
     echo [OK] Compilacion exitosa: visualizador.exe
 ) else (
     echo [ERROR] Error durante la compilacion de visualizador.exe.
+    exit /b 1
 )
 
 echo ============================================
